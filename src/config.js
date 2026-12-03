@@ -91,6 +91,18 @@ const config = {
     silenceMinutes: int(process.env.WA_SILENCE_MINUTES, 45),
 
     /**
+     * How much Baileys itself may log (pino level), straight to stdout.
+     *
+     * Silent normally — it is very chatty. But it is the only witness to what
+     * happens inside a login: on 3 Dec 2026 the bot reported "connected" while
+     * WhatsApp held every live message until the next reconnect, and the step
+     * that could explain it fails only into this logger. Set to 'warn' or
+     * 'info' in Railway to look, then back.
+     */
+    libLogLevel: ['silent', 'fatal', 'error', 'warn', 'info', 'debug', 'trace']
+      .includes(process.env.WA_LIB_LOG_LEVEL) ? process.env.WA_LIB_LOG_LEVEL : 'silent',
+
+    /**
      * The hours during which silence is suspicious, in the display timezone.
      *
      * Outside them an empty inbox is just night, and reconnecting every 45

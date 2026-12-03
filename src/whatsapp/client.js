@@ -282,7 +282,7 @@ class WhatsAppClient extends EventEmitter {
       auth: state,
       ...(version ? { version } : {}),
       // Baileys is chatty at info level; our own logger reports what matters.
-      logger: pino({ level: 'silent' }),
+      logger: pino({ level: config.whatsapp.libLogLevel }),
       browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,      // never appear "online" as a side effect
       // Normally off: we only care about messages from now on, and a full sync
@@ -372,6 +372,7 @@ class WhatsAppClient extends EventEmitter {
       this.lastMessageAt = Date.now();
 
       this.startWatchdog();
+      this.declareActive().catch(() => {});
 
       if (wasReconnecting) {
         // Any reconnect means a window where messages could have been pushed to a
@@ -676,6 +677,40 @@ class WhatsAppClient extends EventEmitter {
    * Drop the socket so the normal reconnect path takes over.
    * @private
    */
+  /**
+   * Tell WhatsApp this device is active, so it pushes live messages to it.
+   *
+   * A linked device that has not said this is treated as passive: WhatsApp
+   * keeps its messages and hands them over at the next login instead. Baileys
+   * sends it during login, but in the same try block as a pre-key upload, so a
+   * failure there skips it and is reported only to Baileys' own logger, which
+   * we run silent. That fits 27 Nov - 3 Dec 2026 exactly: "connected", a test
+   * message double-ticked and never arrived, and every reconnect delivered a
+   * backlog as "append" before going quiet again. Sending it once more is what
+   * WhatsApp Web does on every login, so repeating it is harmless.
+   *
+   * @private
+   */
+  async declareActive() {
+    const sock = this.sock;
+    if (!sock) return;
+    try {
+      await Promise.race([
+        sock.query({
+          tag: 'iq',
+          attrs: { to: '@s.whatsapp.net', xmlns: 'passive', type: 'set' },
+          content: [{ tag: 'active', attrs: {} }]
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('timed out')), PROBE_TIMEOUT_MS))
+      ]);
+      logger.info('Told WhatsApp this device is active');
+    } catch (error) {
+      logger.error(`WhatsApp did not accept "device active": ${error.message}. `
+        + 'Live messages may be held until the next reconnect.');
+    }
+  }
+
   forceReconnect() {
     try {
       this.sock?.end(new Error('watchdog: connection unresponsive'));
