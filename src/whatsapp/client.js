@@ -68,6 +68,20 @@ const VERSION_TTL_MS = 6 * 3_600_000;
 let webVersion = null;
 
 /**
+ * Held-message handover. After login WhatsApp announces how much it held for
+ * this device ("offline preview") and sends it in batches, one per request.
+ * Baileys 7.0.0-rc14 asks for exactly one batch of 100 and never again, so
+ * when more than that was waiting WhatsApp never finishes the handover — and
+ * live messages queue up behind it. Seen 27 Nov - 3 Dec 2026: "connected",
+ * nothing live, each reconnect yielding one more chunk ("append"), and the
+ * library's "handled N offline messages" line never printed.
+ */
+const OFFLINE_BATCH_SIZE = '100';
+const OFFLINE_BATCH_INTERVAL_MS = 3_000;
+/** A stop: 300 requests is 30,000 stanzas, far past any real backlog. */
+const OFFLINE_BATCH_MAX_REQUESTS = 300;
+
+/**
  * The WhatsApp Web version to connect as.
  *
  * Baileys ships with a fixed version, and WhatsApp stops accepting old ones
@@ -305,6 +319,8 @@ class WhatsAppClient extends EventEmitter {
     this.sock.ev.on('creds.update', saveCreds);
     this.sock.ev.on('connection.update', (u) => this.onConnectionUpdate(u, options));
     this.sock.ev.on('messages.upsert', (u) => this.onMessages(u));
+
+    this.drainOffline(this.sock);
 
     // History requested via fetchMessageHistory comes back here, not as a normal
     // message event.
@@ -677,6 +693,58 @@ class WhatsAppClient extends EventEmitter {
    * Drop the socket so the normal reconnect path takes over.
    * @private
    */
+  /**
+   * Keep asking WhatsApp for the next batch of held messages until it says
+   * the handover is complete. See OFFLINE_BATCH_SIZE for why Baileys' single
+   * request is not enough. WhatsApp Web asks again after each batch; asking
+   * on a timer instead is cruder but equivalent, and a request after the end
+   * is simply ignored.
+   *
+   * @param {object} sock - the socket this applies to; a replaced socket stops
+   * @private
+   */
+  drainOffline(sock) {
+    let finished = false;
+    let requests = 0;
+
+    sock.ev.on('connection.update', (update) => {
+      if (update.connection === 'close') finished = true;
+      if (update.receivedPendingNotifications && !finished) {
+        finished = true;
+        logger.info('WhatsApp finished handing over held messages'
+          + (requests ? ` (after ${requests} extra batch request(s))` : '')
+          + ' — live messages flow from here.');
+      }
+    });
+
+    const askForMore = async () => {
+      if (finished || sock !== this.sock) return;
+      if (requests >= OFFLINE_BATCH_MAX_REQUESTS) {
+        logger.error(`WhatsApp is still handing over held messages after ${requests} `
+          + 'batch requests — live messages may be stuck behind them. Restart the bot.');
+        return;
+      }
+      requests += 1;
+      try {
+        await sock.sendNode({
+          tag: 'ib',
+          attrs: {},
+          content: [{ tag: 'offline_batch', attrs: { count: OFFLINE_BATCH_SIZE } }]
+        });
+      } catch (error) {
+        logger.warn(`Could not ask WhatsApp for more held messages: ${error.message}`);
+        return;
+      }
+      setTimeout(() => askForMore().catch(() => {}), OFFLINE_BATCH_INTERVAL_MS);
+    };
+
+    // Baileys answers the preview with the first request; ours follow it.
+    sock.ws.on('CB:ib,,offline_preview', () => {
+      logger.info('WhatsApp is handing over messages it held while the bot was away');
+      setTimeout(() => askForMore().catch(() => {}), OFFLINE_BATCH_INTERVAL_MS);
+    });
+  }
+
   /**
    * Tell WhatsApp this device is active, so it pushes live messages to it.
    *
