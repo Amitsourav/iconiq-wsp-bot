@@ -56,6 +56,50 @@ const RECONNECT_MAX_MS = 15_000;
 const STABLE_AFTER_MS = 60_000;
 
 /**
+ * WhatsApp's answer to a client version it no longer accepts. Not one of
+ * Baileys' DisconnectReason codes, so it is named here.
+ */
+const VERSION_REJECTED = 405;
+
+/** How long a fetched WhatsApp Web version is trusted before asking again. */
+const VERSION_TTL_MS = 6 * 3_600_000;
+
+/** Last version fetched from WhatsApp Web: { version: number[], at: ms }. */
+let webVersion = null;
+
+/**
+ * The WhatsApp Web version to connect as.
+ *
+ * Baileys ships with a fixed version, and WhatsApp stops accepting old ones
+ * without notice. On 1-2 Dec 2026 the built-in 2.3000.1043857760 was refused
+ * with a 405 on every connect, and the bot stayed offline for two days while
+ * a fresh socket with the current version got a QR straight away. So ask
+ * WhatsApp Web what is current; fall back to the built-in one only when that
+ * cannot be reached, since connecting as an old version beats not trying.
+ *
+ * @param {Function} fetchLatestWaWebVersion - from Baileys
+ * @returns {Promise<number[]|undefined>} undefined means "Baileys' default"
+ */
+async function currentWebVersion(fetchLatestWaWebVersion) {
+  if (webVersion && Date.now() - webVersion.at < VERSION_TTL_MS) return webVersion.version;
+  try {
+    const result = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) });
+    if (result?.isLatest && Array.isArray(result.version)) {
+      if (webVersion?.version.join('.') !== result.version.join('.')) {
+        logger.info(`Connecting as WhatsApp Web ${result.version.join('.')}`);
+      }
+      webVersion = { version: result.version, at: Date.now() };
+      return webVersion.version;
+    }
+    logger.warn(`Could not read the current WhatsApp Web version: ${result?.error?.message || 'no version'}`);
+  } catch (error) {
+    logger.warn(`Could not read the current WhatsApp Web version: ${error.message}`);
+  }
+  // A stale fetched version is still newer than the built-in one.
+  return webVersion?.version;
+}
+
+/**
  * Liveness watchdog.
  *
  * A Baileys socket can report "open" while silently receiving nothing — seen live
@@ -216,8 +260,11 @@ class WhatsAppClient extends EventEmitter {
     this.stopping = false;
     fs.mkdirSync(config.whatsapp.sessionPath, { recursive: true });
 
-    const { default: makeWASocket, useMultiFileAuthState, Browsers } = await loadBaileys();
+    const {
+      default: makeWASocket, useMultiFileAuthState, Browsers, fetchLatestWaWebVersion
+    } = await loadBaileys();
     const { state, saveCreds } = await useMultiFileAuthState(config.whatsapp.sessionPath);
+    const version = await currentWebVersion(fetchLatestWaWebVersion);
 
     // `registered` alone is not a reliable answer to "are we already linked?".
     // Baileys sets it during pairing-code registration but leaves it false for a
@@ -233,6 +280,7 @@ class WhatsAppClient extends EventEmitter {
 
     this.sock = makeWASocket({
       auth: state,
+      ...(version ? { version } : {}),
       // Baileys is chatty at info level; our own logger reports what matters.
       logger: pino({ level: 'silent' }),
       browser: Browsers.ubuntu('Chrome'),
@@ -372,6 +420,19 @@ class WhatsAppClient extends EventEmitter {
       // failure — restarting the backoff keeps the common case fast.
       if (this.connectedAt && Date.now() - this.connectedAt > STABLE_AFTER_MS) {
         this.reconnectAttempts = 0;
+      }
+      // Only the drop that ends a connection counts as a fresh incident. Left
+      // set, every failed attempt afterwards also looked like "a drop after a
+      // long healthy stretch", the backoff reset each time, and on 1 Dec 2026
+      // the bot retried every second — about 1,000 attempts an hour.
+      this.connectedAt = null;
+
+      if (statusCode === VERSION_REJECTED) {
+        // Ask WhatsApp Web again next time rather than retrying a version it
+        // has just refused.
+        webVersion = null;
+        logger.error('WhatsApp refused this client version (405) — fetching the '
+          + 'current WhatsApp Web version before the next attempt.');
       }
 
       this.reconnectAttempts += 1;
